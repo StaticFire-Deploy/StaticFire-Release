@@ -1,0 +1,95 @@
+name: Public website check
+on:
+  schedule:
+    - cron: '12,42 * * * *'
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+permissions: {}
+concurrency:
+  group: website-check-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  https:
+    if: github.repository == 'StaticFire-Deploy/StaticFire-Release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Verify the public page and its content-addressed assets
+        shell: bash
+        run: |
+          set -eu
+          python3 -I - <<'PY'
+          import hashlib
+          import http.client
+          import re
+          import ssl
+          import sys
+          import time
+          from html.parser import HTMLParser
+
+          def require(condition):
+              if not condition:
+                  raise ValueError("Check failed")
+
+          class Page(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.ids = set()
+                  self.links = set()
+                  self.resources = {}
+                  self.headings = 0
+
+              def handle_starttag(self, tag, attrs):
+                  a = dict(attrs)
+                  self.ids.add(a.get("id"))
+                  if tag == "a":
+                      self.links.add(a.get("href"))
+                  if tag == "h1":
+                      self.headings += 1
+                  if tag == "link" and a.get("rel") == "stylesheet":
+                      self.resources[a.get("href")] = "text/css"
+                  if tag == "img":
+                      self.resources[a.get("src")] = "image/jpeg"
+
+          def get(path, kind):
+              context = ssl.create_default_context()
+              context.minimum_version = ssl.TLSVersion.TLSv1_2
+              conn = http.client.HTTPSConnection("staticfire.de", context=context, timeout=10)
+              try:
+                  conn.request("GET", path, headers={"Accept-Encoding": "identity", "Cache-Control": "no-cache"})
+                  with conn.getresponse() as r:
+                      require(r.status == 200 and r.headers.get_content_type() == kind)
+                      data = r.read(4_194_305)
+                      require(0 < len(data) <= 4_194_304)
+                      return data
+              finally:
+                  conn.close()
+
+          def check():
+              page = Page()
+              page.feed(get("/", "text/html").decode("utf-8"))
+              page.close()
+              require(page.headings == 1)
+              for target in ("kontakt", "impressum", "datenschutz"):
+                  require(target in page.ids and "#" + target in page.links)
+              require(2 <= len(page.resources) <= 8)
+              require(set(page.resources.values()) == {"text/css", "image/jpeg"})
+              for path, kind in page.resources.items():
+                  match = re.fullmatch(r"assets/([0-9a-f]{64})\.(css|jpg)", path or "")
+                  require(match and ((kind == "text/css") == (match[2] == "css")))
+                  require(hashlib.sha256(get("/" + path, kind)).hexdigest() == match[1])
+
+          for attempt in range(2):
+              try:
+                  check()
+              except Exception:
+                  if attempt:
+                      sys.exit("Website check failed. Review the public site before releasing.")
+                  time.sleep(8)
+              else:
+                  print("Public website, navigation and asset checks passed.")
+                  break
+          PY
