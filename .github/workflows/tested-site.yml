@@ -1,0 +1,212 @@
+name: Tested website sync
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17,47 * * * *'
+permissions: {}
+concurrency:
+  group: staticfire-web
+  cancel-in-progress: false
+jobs:
+  staging:
+    if: github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    environment: staging
+    env:
+      TARGET: staging
+    outputs:
+      expected: ${{ steps.sync.outputs.expected }}
+      previous: ${{ steps.sync.outputs.previous }}
+    steps: &safe_transfer
+      - id: sync
+        name: Validate source, identity and exact destination
+        shell: python
+        env:
+          ENDPOINT: ${{ secrets.SF_SFTP_HOST }}
+          LOGIN: ${{ secrets.SF_SFTP_USER }}
+          ACCESS: ${{ secrets.SF_SFTP_PASSWORD }}
+          IDENTITY: ${{ secrets.SF_SOURCE_READ_KEY }}
+          SOURCE: ${{ secrets.SF_SOURCE_REPO }}
+        run: |
+          import hashlib, os, re, secrets, subprocess as sp, tempfile, time
+          from pathlib import Path
+          
+          def require(ok):
+              if not ok: raise ValueError('check failed')
+          
+          def run(cmd,data=None,env=None):
+              part=sp.run(cmd,input=data,capture_output=True,env=env,timeout=60)
+              require(part.returncode==0)
+              return part.stdout
+          
+          def digest(b): return hashlib.sha256(b).hexdigest()
+          phase='setup'
+          try:
+              os.umask(0o077)
+              temp=tempfile.TemporaryDirectory()
+              os.chdir(temp.name)
+              live=os.environ.pop('TARGET')=='production'
+              host=os.environ.pop('ENDPOINT')
+              user=os.environ.pop('LOGIN')
+              pw=os.environ.pop('ACCESS')
+              source=os.environ.pop('SOURCE')
+              key=os.environ.pop('IDENTITY')
+              require(re.fullmatch(r'[0-9]+\.ssh\.w[0-9]+\.strato\.hosting',host) and re.fullmatch(r'[a-zA-Z0-9_.-]+',user) and len(pw)>=16)
+              require(re.fullmatch(r'[A-Za-z0-9_-]+/[A-Za-z0-9_-]+',source))
+              phase='private source authentication'
+              Path('id').write_text(key.strip()+'\n')
+              Path('git_hosts').write_text('github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n')
+              ge=dict(os.environ,GIT_SSH_COMMAND='ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -i '+str(Path('id').absolute())+' -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile='+str(Path('git_hosts').absolute()))
+              run(['git','init','-q','--bare','repo'])
+              remote='git@github.com:'+source+'.git'
+              def output(k,v):
+                  with open(os.environ['GITHUB_OUTPUT'],'a') as f: print(k+'='+v,file=f)
+              def heads():
+                  res=run(['git','ls-remote','--heads',remote,'main','sf-tested'],env=ge)
+                  return {name:rev for rev,name in (r.split() for r in res.decode('ascii').splitlines())}
+              refs=heads(); rev=refs.get('refs/heads/main')
+              require(re.fullmatch('[0-9a-f]{40}',rev))
+              if rev!=refs.get('refs/heads/sf-tested'):
+                  require(not live)
+                  print('No matching tested revision yet');raise SystemExit(0)
+              run(['git','-C','repo','fetch','--no-tags','--depth=1',remote,'refs/heads/sf-tested'],env=ge)
+              require(run(['git','-C','repo','rev-parse','FETCH_HEAD']).decode().strip()==rev)
+              phase='static files'
+              def blob(path,limit):
+                  entry=run(['git','-C','repo','ls-tree','FETCH_HEAD','--','website/'+path])
+                  require(entry.startswith(b'100644 blob ') and entry.count(b'\n')==1)
+                  obj='FETCH_HEAD:website/'+path
+                  require(0<int(run(['git','-C','repo','cat-file','-s',obj]))<=limit)
+                  return run(['git','-C','repo','cat-file','blob',obj])
+              src=blob('index.html',200000).decode('utf8')
+              css=blob('style.css',500000); jpg=blob('werkstatt.jpg',4194304)
+              require(jpg.startswith(b'\xff\xd8\xff') and jpg.endswith(b'\xff\xd9'))
+              require(src.count('{{STYLE}}')==1 and src.count('{{PHOTO}}')==1)
+              require(not re.search(r'(?i)<\?|<\s*(script|form|base|iframe|object|embed|meta\s+http-equiv)|\son\w+\s*=|javascript\s*:|data\s*:',src))
+              require(not re.search(r'(?i)@import|url\s*\(|<\?|expression\s*\(',css.decode('utf8')))
+              from html.parser import HTMLParser
+              class Links(HTMLParser):
+                  def handle_starttag(self,tag,attrs):
+                      for k,v in attrs:
+                          if k in ('href','src','action','srcset','formaction','xlink:href'):
+                              require(v is not None and (v.startswith('#') or v in ('{{STYLE}}','{{PHOTO}}','mailto:info@staticfire.de')))
+              probe=Links();probe.feed(src);probe.close()
+              for id in ('kontakt','impressum','datenschutz'):
+                  require('id="'+id+'"' in src and 'href="#'+id+'"' in src)
+              require('info@staticfire.de' in src)
+              styles='assets/'+digest(css)+'.css'; photo='assets/'+digest(jpg)+'.jpg'
+              data=src.replace('{{STYLE}}',styles).replace('{{PHOTO}}',photo).encode()
+              def https(path):
+                  return run(['curl','-q','-fsS','--max-time','15','-H','Cache-Control: no-cache','--proto','=https','https://staticfire.de/'+path])
+              def extract(b):
+                  links=re.findall(rb'(?:href|src)="(assets/[a-f0-9]{64}\.(?:css|jpg))"',b)
+                  require(len(links)==2 and len(set(links))==2)
+                  return [v.decode() for v in links]
+              def fetch_public(b):
+                  old={'index.html':b}
+                  for path in extract(b):
+                      binary=https(path);require(digest(binary)==path[7:71]);old[path]=binary
+                  return old
+              phase='public baseline'
+              baseline=https(''); basehash=digest(baseline)
+              before=fetch_public(baseline)
+              after={'index.html':data,styles:css,photo:jpg}
+              if live:
+                  require(os.environ['EXPECTED']==digest(data) and os.environ['PREVIOUS']==basehash)
+              elif before==after:
+                  print('No change to the live website');raise SystemExit(0)
+              Path('candidate').write_bytes(data)
+              phase='provider host identity'
+              scan=run(['ssh-keyscan','-T','10','-t','ed25519',host])
+              Path('known').write_bytes(scan)
+              fps=run(['ssh-keygen','-lf','known','-E','sha256']).decode().splitlines()
+              require(fps and all(line.split()[1]=='SHA256:1gx2w8Rtv3wCgi7Jh8myf/KVd72cRQbow03UP8P095Q' and line.endswith('(ED25519)') for line in fps))
+              print('Approved source and provider host verified')
+              phase='restricted SFTP login'
+              Path('ask').write_text('#!/bin/sh\nprintf "%s\\n" "$PASS"\n');Path('ask').chmod(0o700)
+              se=dict(os.environ,PASS=pw,SSH_ASKPASS=str(Path('ask').absolute()),SSH_ASKPASS_REQUIRE='force',DISPLAY=':7')
+              cmd=['sftp','-F','/dev/null','-P','22','-oBatchMode=no','-oPreferredAuthentications=password','-oNumberOfPasswordPrompts=1','-oStrictHostKeyChecking=yes','-oHostKeyAlgorithms=ssh-ed25519','-oUserKnownHostsFile='+str(Path('known').absolute()),'-b','-',user+'@'+host]
+              def sync(lines): return run(cmd,('cd /\n'+lines+'\n').encode(),se)
+              def listing(path): return {q.strip().split('/')[-1] for q in sync('ls -1a '+path).decode().splitlines() if q.strip() and not q.startswith('sftp>')}-{'.','..',''}
+              root=listing('.')
+              tmp='probe-'+secrets.token_hex(12)
+              def pull(path):
+                  sync('get '+path+' received')
+                  return Path('received').read_bytes()
+              def upload(path,body):
+                  Path('payload').write_bytes(body)
+                  sync('put payload '+path+'\nget '+path+' checked')
+                  require(Path('checked').read_bytes()==body)
+              if not live:
+                  phase='staging protection'
+                  require({'.htaccess','.staticfire-stage'}<=root and root<={'.htaccess','.staticfire-stage','recovery'})
+                  require(pull('.htaccess')==b'Require all denied\n' and pull('.staticfire-stage')==b'StaticFire staging v1\n')
+                  if 'recovery' not in root:sync('mkdir recovery\nchmod 700 recovery')
+                  phase='bounded recovery archive'
+                  existing=listing('recovery')
+                  require(len(existing)<500 and all(re.fullmatch('[a-f0-9]{64}',n) for n in existing))
+                  require(basehash=='e9508ff08a34ad3e2a4055d42ee665a527f60ca81684e6e7df842516a2bcddc5' or basehash in existing)
+                  def save(batch):
+                      name=digest(batch['index.html']);dest='recovery/'+name
+                      if name not in existing:
+                          work='pack-'+secrets.token_hex(12)
+                          sync('mkdir '+work+'\nmkdir '+work+'/assets')
+                          for path,body in batch.items():upload(work+'/'+path,body)
+                          sync('rename '+work+' '+dest)
+                      for path,body in batch.items():require(pull(dest+'/'+path)==body)
+                  save(before);save(after)
+                  phase='rehearsal and restore'
+                  sync('mkdir '+tmp)
+                  upload(tmp+'/index.html',baseline);upload(tmp+'/next',data)
+                  sync(f'rename {tmp}/next {tmp}/index.html')
+                  require(pull(tmp+'/index.html')==data)
+                  upload(tmp+'/restore',baseline);sync(f'rename {tmp}/restore {tmp}/index.html')
+                  require(pull(tmp+'/index.html')==baseline)
+                  sync(f'rm {tmp}/index.html\nrmdir {tmp}')
+                  require(heads()==refs)
+                  output('expected',digest(data));output('previous',basehash)
+                  print('Both versions archived privately and rollback verified')
+              else:
+                  phase='verify complete live baseline'
+                  require({'index.html','assets','status'}<=root and root<={'index.html','assets','status','release-3d0a517'})
+                  require(pull('status/index.php') and digest(Path('received').read_bytes())=='cc08464397b3f173febd3a9b2713cb4456e36eba6dd1a87c1ea5795bca48f276')
+                  for path,body in before.items():require(pull(path)==body)
+                  phase='immutable assets'
+                  current=listing('assets');added=[]
+                  for path,body in after.items():
+                      if path=='index.html':continue
+                      if path[7:] not in current:
+                          upload(tmp,body);sync('chmod 644 '+tmp+'\nrename '+tmp+' '+path);added.append(path)
+                      require(pull(path)==body and https(path)==body)
+                  phase='atomic switch'
+                  upload(tmp,data);sync('chmod 644 '+tmp)
+                  require(heads()==refs and pull('index.html')==baseline and https('')==baseline)
+                  try:
+                      sync('rename '+tmp+' index.html')
+                      require(pull('index.html')==data and https('')==data and fetch_public(data)==after)
+                      require(b'Datenbank testen' in https('status/'))
+                  except Exception:
+                      phase='rollback'
+                      now=pull('index.html');require(now in (data,baseline))
+                      if now==data:
+                          upload(tmp,baseline);sync('chmod 644 '+tmp+'\nrename '+tmp+' index.html')
+                      require(pull('index.html')==baseline and https('')==baseline and fetch_public(baseline)==before)
+                      phase='reverted to previous version';raise
+                  print('Verified website and database page over HTTPS')
+          
+          except Exception:
+              raise SystemExit('Stopped: '+phase)
+          finally:
+              if 'temp' in globals(): temp.cleanup()
+  production:
+    needs: staging
+    if: github.ref == 'refs/heads/main' && github.ref_protected && needs.staging.result == 'success' && needs.staging.outputs.expected != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    environment: production
+    env:
+      TARGET: production
+      EXPECTED: ${{ needs.staging.outputs.expected }}
+      PREVIOUS: ${{ needs.staging.outputs.previous }}
+    steps: *safe_transfer
