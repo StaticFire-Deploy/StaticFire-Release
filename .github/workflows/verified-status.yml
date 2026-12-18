@@ -1,0 +1,140 @@
+name: Verified status deployment
+on:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: staticfire-web
+  cancel-in-progress: false
+jobs:
+  staging:
+    if: github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    environment: staging
+    env:
+      TARGET: staging
+    steps: &safe_transfer
+      - name: Validate source, identity and exact destination
+        shell: python
+        env:
+          ENDPOINT: ${{ secrets.SF_SFTP_HOST }}
+          LOGIN: ${{ secrets.SF_SFTP_USER }}
+          ACCESS: ${{ secrets.SF_SFTP_PASSWORD }}
+          IDENTITY: ${{ secrets.SF_SOURCE_READ_KEY }}
+          SOURCE: ${{ secrets.SF_SOURCE_REPO }}
+        run: |
+          import hashlib, os, re, secrets, subprocess as sp, tempfile, time
+          from pathlib import Path
+          
+          def require(ok):
+              if not ok: raise ValueError('check failed')
+          
+          def run(cmd,data=None,env=None):
+              part=sp.run(cmd,input=data,capture_output=True,env=env,timeout=60)
+              require(part.returncode==0)
+              return part.stdout
+          
+          def digest(b): return hashlib.sha256(b).hexdigest()
+          phase='setup'
+          try:
+              os.umask(0o077)
+              temp=tempfile.TemporaryDirectory()
+              os.chdir(temp.name)
+              live=os.environ.pop('TARGET')=='production'
+              host=os.environ.pop('ENDPOINT')
+              user=os.environ.pop('LOGIN')
+              pw=os.environ.pop('ACCESS')
+              source=os.environ.pop('SOURCE')
+              key=os.environ.pop('IDENTITY')
+              require(re.fullmatch(r'[0-9]+\.ssh\.w[0-9]+\.strato\.hosting',host) and re.fullmatch(r'[a-zA-Z0-9_.-]+',user) and len(pw)>=16)
+              require(re.fullmatch(r'[A-Za-z0-9_-]+/[A-Za-z0-9_-]+',source))
+              phase='private source authentication'
+              Path('id').write_text(key.strip()+'\n')
+              Path('git_hosts').write_text('github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n')
+              ge=dict(os.environ,GIT_SSH_COMMAND='ssh -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -i '+str(Path('id').absolute())+' -o StrictHostKeyChecking=yes -o HostKeyAlgorithms=ssh-ed25519 -o UserKnownHostsFile='+str(Path('git_hosts').absolute()))
+              run(['git','init','-q','--bare','repo'])
+              remote='git@github.com:'+source+'.git'
+              run(['git','-C','repo','fetch','--no-tags','--depth=1',remote,'refs/heads/main'],env=ge)
+              Path('id').unlink()
+              phase='approved source bytes'
+              data=run(['git','-C','repo','cat-file','blob','FETCH_HEAD:cloud-status/index.php'])
+              require(digest(data)=='cc08464397b3f173febd3a9b2713cb4456e36eba6dd1a87c1ea5795bca48f276')
+              Path('candidate').write_bytes(data)
+              phase='provider host identity'
+              scan=run(['ssh-keyscan','-T','10','-t','ed25519',host])
+              Path('known').write_bytes(scan)
+              fps=run(['ssh-keygen','-lf','known','-E','sha256']).decode().splitlines()
+              require(fps and all(line.split()[1]=='SHA256:1gx2w8Rtv3wCgi7Jh8myf/KVd72cRQbow03UP8P095Q' and line.endswith('(ED25519)') for line in fps))
+              print('Approved source and provider host verified')
+              phase='restricted SFTP login'
+              Path('ask').write_text('#!/bin/sh\nprintf "%s\\n" "$PASS"\n');Path('ask').chmod(0o700)
+              se=dict(os.environ,PASS=pw,SSH_ASKPASS=str(Path('ask').absolute()),SSH_ASKPASS_REQUIRE='force',DISPLAY=':7')
+              cmd=['sftp','-F','/dev/null','-P','22','-oBatchMode=no','-oPreferredAuthentications=password','-oNumberOfPasswordPrompts=1','-oStrictHostKeyChecking=yes','-oHostKeyAlgorithms=ssh-ed25519','-oUserKnownHostsFile='+str(Path('known').absolute()),'-b','-',user+'@'+host]
+              def sync(lines): return run(cmd,('cd /\n'+lines+'\n').encode(),se)
+              def listing(path): return {q.strip().split('/')[-1] for q in sync('ls -1a '+path).decode().splitlines() if q.strip() and not q.startswith('sftp>')}-{'.','..',''}
+              root=listing('.')
+              tmp='probe-'+secrets.token_hex(12)
+              if not live:
+                  phase='staging root'
+                  require(root=={'.htaccess','.staticfire-stage'})
+                  sync('get .htaccess deny\nget .staticfire-stage marker')
+                  require(Path('deny').read_bytes()==b'Require all denied\n' and Path('marker').read_bytes()==b'StaticFire staging v1\n')
+                  phase='private rollback'
+                  Path('old').write_bytes(b'owner rehearsal')
+                  sync(f'mkdir {tmp}\ncd {tmp}\nput old previous\nput candidate next\nrename next active\nget active tested')
+                  require(Path('tested').read_bytes()==data)
+                  sync(f'cd {tmp}\nrename active retired\nrename previous active\nget active restored')
+                  require(Path('restored').read_bytes()==Path('old').read_bytes())
+                  sync(f'cd {tmp}\nrm active\nrm retired\ncd ..\nrmdir {tmp}')
+                  require(listing('.')==root)
+                  print('Staging upload, byte verification, rollback and cleanup passed')
+              else:
+                  phase='production identity'
+                  require({'index.html','assets'}<=root and root<={'index.html','assets','release-3d0a517','status'})
+                  sync('get index.html home')
+                  require(digest(Path('home').read_bytes())=='e9508ff08a34ad3e2a4055d42ee665a527f60ca81684e6e7df842516a2bcddc5')
+                  def https(path): return run(['curl','-q','-fsS','--max-time','15','--proto','=https','https://staticfire.de/'+path])
+                  require(https('')==Path('home').read_bytes())
+                  for ext,sha in [('css','3ea46fefa14ec654c895ba7e12537a8173fdb2beae130c28d1b2aa4de1d0f893'),('jpg','c257391d88b139009c75c215d6a07d04492e9bc2324f803cedda8fa563111d98')]:
+                      path='assets/'+sha+'.'+ext
+                      sync('get '+path+' asset')
+                      require(digest(Path('asset').read_bytes())==sha and digest(https(path))==sha)
+                  phase='isolated path'
+                  def verify():
+                      require(listing('status')=={'index.php'})
+                      sync('get status/index.php verify')
+                      require(Path('verify').read_bytes()==data)
+                      body=https('status/')
+                      require(b'Datenbank testen' in body and b'id="proof"' in body and b'<?php' not in body)
+                      require(https('')==Path('home').read_bytes())
+                  if 'status' in root:
+                      verify();print('Existing status verified, unchanged')
+                  else:
+                      phase='new directory'
+                      sync(f'mkdir {tmp}\nchmod 700 {tmp}\nput candidate {tmp}/index.php\nget {tmp}/index.php uploaded')
+                      require(Path('uploaded').read_bytes()==data and listing(tmp)=={'index.php'} and 'status' not in listing('.'))
+                      sync(f'chmod 644 {tmp}/index.php\nchmod 755 {tmp}\nrename {tmp} status')
+                      phase='live readback and HTTPS'
+                      try: verify()
+                      except Exception:
+                          phase='rollback'
+                          sync('get status/index.php owned')
+                          require(Path('owned').read_bytes()==data and listing('status')=={'index.php'})
+                          sync(f'rename status {tmp}\nrm {tmp}/index.php\nrmdir {tmp}')
+                          require(listing('.')==root and https('')==Path('home').read_bytes())
+                          phase='HTTPS failed, previous website restored'
+                          raise
+                      print('Dedicated status published, verified over HTTPS, homepage preserved')
+          except Exception:
+              raise SystemExit('Stopped: '+phase)
+          finally:
+              if 'temp' in globals(): temp.cleanup()
+  production:
+    needs: staging
+    if: github.ref == 'refs/heads/main' && github.ref_protected && needs.staging.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    environment: production
+    env:
+      TARGET: production
+    steps: *safe_transfer
